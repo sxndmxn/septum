@@ -1,0 +1,231 @@
+/// Compares the links of a project with its rules.
+namespace septum
+
+priv const NO_PART: str = "this file is in no part. Add it to [parts]"
+
+pub struct Break {
+    pub file: str
+    pub line: u64
+    pub why: str
+}
+
+/// How often one group uses another one.
+pub struct Edge {
+    pub from: str
+    pub to: str
+    pub links: u64
+    pub allowed: bool
+}
+
+pub struct Report {
+    pub breaks: Vec<Break>
+    pub edges: Vec<Edge>
+    /// Accepted uses that the code does not have, or that the rules allow anyway.
+    pub stale: Vec<str>
+}
+
+/// A place that holds nothing is a rule that protects nothing, such as after a file got a new name.
+pub fn empty_place(rules: Rules, project: Project) -> Option<str> {
+    let used: Set<str> = Set.new()
+    for f in project.files {
+        if rules.ignores(f) { continue }
+        if rules.fit_of(f) is .Some(fit) { let _ = used.insert(fit.place.clone()) }
+    }
+    for group in rules.parts {
+        for place in group.places {
+            if !used.contains(place) { return .Some("[parts] ${group.name}: \"$place\" holds no file with code, or more exact places take them all") }
+        }
+    }
+    for place in rules.ignore {
+        if !project.files.any({ f => holds(place, f) }) { return .Some("ignore: no file with code fits \"$place\"") }
+    }
+    for group in rules.outside {
+        for place in group.places {
+            if !project.symbols.any({ s => is_outside(s.file) && (s.name == place || s.name.starts_with("$place.")) }) {
+                return .Some("[outside] ${group.name}: no package or library here has the name \"$place\"")
+            }
+        }
+    }
+    .None
+}
+
+/// The names that septum asks about: all of the project, and the outside code that the rules name.
+pub fn names_of(rules: Rules, project: Project) -> Vec<str> {
+    let names: Set<str> = Set.new()
+    for s in project.symbols {
+        if s.kind == "test" || s.is_hidden() { continue }
+        if !is_outside(s.file) || rules.outside_of(s.name).is_some() { let _ = names.insert(s.name.clone()) }
+    }
+    [n.clone() for n in names.items_view()]
+}
+
+priv fn add_edge(mut edges: Vec<Edge>, from: str, to: str, allowed: bool) {
+    for i in 0..edges.len() {
+        if edges[i].from == from && edges[i].to == to {
+            edges[i].links += 1
+            return
+        }
+    }
+    edges.push(Edge { from: from.clone(), to: to.clone(), links: 1, allowed: allowed })
+}
+
+/// `texts` holds the code of each file from `bare`, so that a break can name the line of the use.
+pub fn judge(rules: Rules, project: Project, links: Vec<Link>, texts: Map<str, str>) -> Report {
+    let breaks: Vec<Break> = []
+    let edges: Vec<Edge> = []
+    let accepted: Set<str> = Set.new()
+    for file in project.files {
+        if !rules.ignores(file) && rules.part_of(file).is_none() {
+            breaks.push(Break { file: file.clone(), line: 1, why: NO_PART })
+        }
+    }
+    for link in links {
+        if rules.ignores(link.file) { continue }
+        let .Some(from) = rules.part_of(link.file) else { continue }
+        let to: str = ""
+        if link.home is .Some(home) {
+            to = if rules.ignores(home) { "the ignored file $home" } else { rules.part_of(home) ?? continue }
+        } else {
+            to = rules.outside_of(link.target) ?? continue
+        }
+        if from == to { continue }
+        let allowed = rules.allows(from, to)
+        let key = "${link.file}: ${link.target}"
+        if !allowed && rules.accept.contains(key) {
+            let _ = accepted.insert(key)
+            continue
+        }
+        add_edge(mut edges, from, to, allowed)
+        if allowed { continue }
+        let text = texts.lookup(link.file) ?? ""
+        let line = use_line(text, link.line, link.target)
+        let how = if by_method(text, line, link.target) { " (a method call)" } else { "" }
+        breaks.push(Break { file: link.file.clone(), line: line, why: "$from may not use $to: ${link.target}$how" })
+    }
+    breaks.sort_by { a, b =>
+        let by_file = a.file.cmp(b.file)
+        if by_file is .Equal { a.line.cmp(b.line) } else { by_file }
+    }
+    Report { breaks: breaks, edges: edges, stale: [a.clone() for a in rules.accept if !accepted.contains(a)] }
+}
+
+priv fn in_name(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_'
+}
+
+/// Does `line` hold `name` as a whole word?
+priv fn says(line: str, name: str) -> bool {
+    let at: u64 = 0
+    while at < line.len() {
+        let found = line.find_from(name, at) catch { NotFound { .. } => return false }
+        let end = found + name.len()
+        let starts = found == 0 || !in_name(name.byte(0)) || !in_name(line.byte(found - 1))
+        if starts && (end == line.len() || !in_name(name.byte(name.len() - 1)) || !in_name(line.byte(end))) { return true }
+        at = end
+    }
+    false
+}
+
+priv fn at_text(b: [u8], at: u64, want: str) -> bool {
+    if at + want.len() > b.len() { return false }
+    for i in 0..want.len() { if b[at + i] != want.byte(i) { return false } }
+    true
+}
+
+/// The code of a file with spaces in place of comments and quoted text. Code in `${...}` stays. Lines keep their numbers.
+pub fn bare(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    // The quotes that are open, from the outside in: the end mark, and how many `{` its `${` has open.
+    let ends: Vec<str> = []
+    let depths: Vec<u64> = []
+    let quoted = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let skip: u64 = 1
+        let keep = !quoted
+        if quoted {
+            let end = ends[ends.len() - 1].clone()
+            if at_text(b, i, end) {
+                skip = end.len()
+                let _ = ends.pop() ?? ""
+                let _ = depths.pop() ?? 0
+                quoted = false
+            } else if !end.contains("#") && (c == '\\' || at_text(b, i, "$$$$")) {
+                skip = 2
+            } else if !end.contains("#") && at_text(b, i, "$${") {
+                skip = 2
+                quoted = false
+                depths[depths.len() - 1] = 1
+            }
+        } else if at_text(b, i, "//") {
+            while i + skip < b.len() && b[i + skip] != '\n' { skip += 1 }
+            keep = false
+        } else if c == '\'' && i + 2 < b.len() && (b[i + 2] == '\'' || b[i + 1] == '\\') {
+            skip = 3
+            while i + skip < b.len() && b[i + skip - 1] != '\'' && b[i + skip] != '\n' { skip += 1 }
+            keep = false
+        } else if at_text(b, i, "r#\"") && (i == 0 || !in_name(b[i - 1])) {
+            skip = 3
+            ends.push("\"#")
+            depths.push(0)
+            quoted = true
+            keep = false
+        } else if c == '"' {
+            let mark: str = if at_text(b, i, "\"\"\"") { "\"\"\"" } else { "\"" }
+            skip = mark.len()
+            ends.push(mark)
+            depths.push(0)
+            quoted = true
+            keep = false
+        } else if !ends.is_empty() && (c == '{' || c == '}') {
+            let last = depths.len() - 1
+            if c == '{' { depths[last] += 1 } else { depths[last] -= 1 }
+            if depths[last] == 0 {
+                quoted = true
+                keep = false
+            }
+        }
+        let stop = std.num.min(i + skip, b.len())
+        for j in i..stop { out.push(if keep || b[j] == '\n' { b[j] } else { ' ' }) }
+        i = stop
+    }
+    std.text.from_utf8(out) ?? text.clone()
+}
+
+/// Does the line name only the last word of `target`, as `x.open()` does? Then the compiler chose the type.
+/// When it cannot tell the type, it lists each method with that name, so such a break can be wrong.
+priv fn by_method(code: str, line: u64, target: str) -> bool {
+    let words = target.split(".")
+    let lines = code.lines()
+    if words.len() < 3 || line == 0 || line > lines.len() { return false }
+    let last = words[words.len() - 1]
+    says(lines[line - 1], ".$last") && !says(lines[line - 1], "${words[words.len() - 2]}.$last")
+}
+
+/// The line where the definition that starts at `start` first uses `target`. `code` comes from `bare`.
+/// Blood gives only the start of the definition. When no line says the name, that start is the answer.
+pub fn use_line(code: str, start: u64, target: str) -> u64 {
+    let lines = code.lines()
+    let first = if start == 0 { 0 } else { start - 1 }
+    let body: Vec<u64> = []
+    let in_code = false
+    for i in first..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        // The next definition starts at the left edge with a word or an attribute.
+        let left = in_name(lines[i].byte(0)) || lines[i].byte(0) == '@'
+        if start > 0 && in_code && left { break }
+        if !line.starts_with("@") || line.contains("{") { in_code = true }
+        body.push(i)
+    }
+    // The full name first, then shorter ends of it, then a method call, then a call, then the word alone.
+    let words = target.split(".")
+    let last = words[words.len() - 1]
+    let names: Vec<str> = []
+    for i in 0..words.len() - 1 { names.push(std.text.join(words.slice(i, words.len()), ".")) }
+    for name in [".$last", "$last(", last.clone()] { names.push(name.clone()) }
+    for name in names { for i in body { if says(lines[i], name) { return i + 1 } } }
+    first + 1
+}

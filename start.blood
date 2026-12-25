@@ -1,0 +1,76 @@
+/// Writes first rules from the links that a project has now.
+namespace septum
+
+/// The folder of a file, or nothing for a file at the top.
+priv fn folder_of(path: str) -> str {
+    let names = path.split("/")
+    std.text.join(names.slice(0, names.len() - 1), "/")
+}
+
+priv fn is_test(path: str) -> bool {
+    let name = path.split("/")
+    let last = name[name.len() - 1]
+    last.ends_with("_tests.blood") || last.ends_with("_spec.blood") || last == "tests.blood" || path.starts_with("tests/") || path.contains("/tests/")
+}
+
+priv fn quoted(names: [str]) -> str { std.text.join([std.json.encode(n) for n in names], ", ") }
+
+/// One part for each folder. A project with one folder gets one part for each file.
+pub fn first_rules(project: Project, links: Vec<Link>) -> Rules {
+    let rules = Rules { parts: [], outside: [], may_use: [], ignore: [], accept: [] }
+    let folders: Vec<str> = []
+    let code: Vec<str> = []
+    for f in project.files {
+        if is_test(f) {
+            rules.ignore.push(f.clone())
+            continue
+        }
+        code.push(f.clone())
+        let folder = folder_of(f)
+        if !folders.contains(folder) { folders.push(folder) }
+    }
+    for f in code {
+        let folder = folder_of(f)
+        let place = if folders.len() < 2 || folder.is_empty() { f.clone() } else { "$folder/" }
+        let name = if place.ends_with("/") { folder } else { f.replace(".blood", "") }
+        if rules.parts.any({ g => g.places.contains(place) }) { continue }
+        rules.parts.push(Group { name: if named(rules.parts, name) { place.clone() } else { name }, places: [place] })
+    }
+    for link in links {
+        let name = link.target.split(".")[0]
+        if link.home.is_some() || name == "std" || is_test(link.file) || rules.outside_of(name).is_some() { continue }
+        rules.outside.push(Group { name: if named(rules.parts, name) { "package $name" } else { name.clone() }, places: [name.clone()] })
+    }
+    for part in rules.parts {
+        let uses: Vec<str> = []
+        for link in links {
+            if rules.ignores(link.file) || (rules.part_of(link.file) ?? "") != part.name { continue }
+            let to = if link.home is .Some(home) { rules.part_of(home) } else { rules.outside_of(link.target) }
+            let name = to ?? continue
+            if name != part.name && !uses.contains(name) { uses.push(name) }
+        }
+        uses.sort()
+        rules.may_use.push(Group { name: part.name.clone(), places: uses })
+    }
+    rules
+}
+
+pub fn write_rules(rules: Rules) -> str {
+    let out = """
+# Which part of this project may use which. `septum check` reports each break.
+# These first rules allow all that the code does now. Remove what it must not do.
+
+# Files that septum does not check, such as tests.
+ignore = [${quoted(rules.ignore)}]
+
+# A part is a list of files, folders ("web/") and patterns ("*_view.blood"). The most exact fit wins.
+[parts]
+
+"""
+    for g in rules.parts { out.push("${std.json.encode(g.name)} = [${quoted(g.places)}]\n") }
+    out.push("\n# Packages and library names to control, such as \"std.sys.Net\". Other outside code is free.\n[outside]\n")
+    for g in rules.outside { out.push("${std.json.encode(g.name)} = [${quoted(g.places)}]\n") }
+    out.push("\n# What each part may use. \"*\" is everything.\n[may_use]\n")
+    for g in rules.may_use { out.push("${std.json.encode(g.name)} = [${quoted(g.places)}]\n") }
+    out
+}

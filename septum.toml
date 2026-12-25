@@ -1,0 +1,24 @@
+# The rules of septum for its own code. Only `main` and `links` touch the computer.
+ignore = ["septum_tests.blood"]
+
+[parts]
+main = ["main.blood"]
+rules = ["rules.blood"]
+links = ["links.blood"]
+breaks = ["breaks.blood"]
+draw = ["draw.blood"]
+start = ["start.blood"]
+
+[outside]
+programs = ["std.sys.Process"]
+files = ["std.sys.Fs"]
+pictures = ["mermaid", "color"]
+toml = ["toml"]
+
+[may_use]
+main = ["*"]
+rules = ["toml"]
+links = ["programs"]
+breaks = ["rules", "links"]
+draw = ["rules", "links", "breaks", "pictures"]
+start = ["rules", "links"]

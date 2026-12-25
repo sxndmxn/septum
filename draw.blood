@@ -1,0 +1,126 @@
+/// Draws the parts and the real links between them as an SVG picture.
+namespace septum
+
+priv const INK: u32 = 0xe8dfd3ff
+priv const QUIET: u32 = 0x8f857bff
+priv const PAPER: u32 = 0x0b0908ff
+priv const BOX: u32 = 0x1a1614ff
+priv const EDGE: u32 = 0x5b524bff
+priv const THREAD: u32 = 0x6e645cff
+priv const BLOOD: u32 = 0xe5202bff
+
+priv fn look() -> mermaid.Style {
+    mermaid.Style {
+        text: color.from_rgba_u32(INK),
+        muted: color.from_rgba_u32(QUIET),
+        surface: color.from_rgba_u32(PAPER),
+        surface_border: color.from_rgba_u32(PAPER),
+        node_fill: color.from_rgba_u32(BOX),
+        node_border: color.from_rgba_u32(EDGE),
+        line: color.from_rgba_u32(THREAD),
+        cluster_fill: color.from_rgba_u32(BOX),
+        cluster_border: color.from_rgba_u32(EDGE),
+        label_bg: color.from_rgba_u32(PAPER),
+        max_width: 0.0,
+        node_spacing: 44.0,
+        rank_spacing: 64.0,
+    }
+}
+
+priv fn plural(n: u64, word: str) -> str { if n == 1 { "1 $word" } else { "$n ${word}s" } }
+
+/// Mermaid reads quotes and brackets, so a name from the rules file loses them.
+priv fn plain(name: str) -> str { name.replace("\"", "'").replace("<", "(").replace(">", ")") }
+
+priv fn number_of(names: [str], name: str) -> u64 {
+    for i in 0..names.len() { if names[i] == name { return i } }
+    names.len()
+}
+
+/// Do the allowed links that are left still lead from `from` to `to`?
+priv fn leads(edges: [Edge], gone: Set<u64>, from: str, to: str) -> bool {
+    let reached: Vec<str> = [from.clone()]
+    let at: u64 = 0
+    while at < reached.len() {
+        for i in 0..edges.len() {
+            let e = edges[i]
+            if !e.allowed || gone.contains(i) || e.from != reached[at] || reached.contains(e.to) { continue }
+            if e.to == to { return true }
+            reached.push(e.to.clone())
+        }
+        at += 1
+    }
+    false
+}
+
+/// The allowed links that a longer path of the picture shows too. Without them, a picture of many parts is readable.
+priv fn shown_twice(edges: [Edge]) -> Set<u64> {
+    let gone: Set<u64> = Set.new()
+    for i in 0..edges.len() {
+        if !edges[i].allowed { continue }
+        let _ = gone.insert(i)
+        if !leads(edges, gone, edges[i].from, edges[i].to) { let _ = gone.remove(i) }
+    }
+    gone
+}
+
+/// The chart as Mermaid text. A thick arrow is a break, and it says how many.
+pub fn chart(rules: Rules, project: Project, report: Report) -> str {
+    let names: Vec<str> = []
+    let gone = shown_twice(report.edges)
+    let out = if gone.is_empty() { "" } else { "---\ntitle: Not drawn: ${plural(gone.len(), "direct link")} between parts that the arrows here already connect\n---\n" }
+    out.push("flowchart TD\n")
+    for group in rules.parts {
+        let count: u64 = 0
+        for f in project.files { if !rules.ignores(f) && (rules.part_of(f) ?? "") == group.name { count += 1 } }
+        out.push("n${names.len()}[\"${plain(group.name)}<br/>${plural(count, "file")}\"]\n")
+        names.push(group.name.clone())
+    }
+    for group in rules.outside {
+        out.push("n${names.len()}([\"${plain(group.name)}\"])\n")
+        names.push(group.name.clone())
+    }
+    for i in 0..report.edges.len() {
+        if gone.contains(i) { continue }
+        let e = report.edges[i]
+        let from = number_of(names, e.from)
+        let to = number_of(names, e.to)
+        if to == names.len() {
+            out.push("n$to[\"${plain(e.to)}\"]\n")
+            names.push(e.to.clone())
+        }
+        if e.allowed { out.push("n$from --> n$to\n") } else { out.push("n$from ==>|${plural(e.links, "break")}| n$to\n") }
+    }
+    out
+}
+
+priv fn near(a: mermaid.Pt, b: mermaid.Pt) -> bool {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    x * x + y * y < 4.0
+}
+
+/// Is this triangle the head of a thick arrow?
+priv fn heads_break(scene: mermaid.Scene, t: mermaid.SceneTri) -> bool {
+    for e in scene.edges {
+        if !(e.line is .Thick) || e.waypoints.is_empty() { continue }
+        let tip = e.waypoints[e.waypoints.len() - 1]
+        if near(t.a, tip) || near(t.b, tip) || near(t.c, tip) { return true }
+    }
+    false
+}
+
+/// The picture. Thick arrows, their heads and their labels are red.
+pub fn picture(source: str) -> str fails { mermaid.Error } {
+    let style = look()
+    let scene = mermaid.layout(mermaid.parse(source)?, style)?
+    let red = color.from_rgba_u32(BLOOD)
+    for i in 0..scene.strokes.len() { if scene.strokes[i].width == style.thick_stroke_width { scene.strokes[i].color = red } }
+    for i in 0..scene.labels.len() { if scene.labels[i].is_edge_label { scene.labels[i].color = red } }
+    for i in 0..scene.fills.len() {
+        if scene.fills[i] is .Tris { from, len, layer, .. } && layer == 1 && len > 0 && heads_break(scene, scene.tris[from.to_u64()]) {
+            scene.fills[i] = .Tris { from: from, len: len, color: red, layer: layer }
+        }
+    }
+    mermaid.to_svg(scene, style)
+}

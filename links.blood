@@ -1,0 +1,157 @@
+/// Asks the compiler which definition uses which. No text search decides a link.
+namespace septum
+
+/// `blood map --json --all` gives one of these for each definition.
+@derive(std.Json) pub struct Symbol {
+    pub name: str
+    pub kind: str
+    pub file: str
+    pub sig: str = ""
+}
+
+/// Only the code of a package can use its own private names.
+pub fn Symbol.is_hidden(s: Symbol) -> bool { is_outside(s.file) && s.sig.starts_with("priv ") }
+
+@derive(std.Json) pub struct Caller {
+    pub name: str
+    pub file: str
+    pub line: u64
+}
+
+@derive(std.Json) pub struct Target {
+    pub target: str = ""
+    pub ok: bool = true
+    pub callers: Vec<Caller> = []
+}
+
+@derive(std.Json) priv struct Targets {
+    ok: bool = true
+    items: Vec<Target> = []
+}
+
+/// One definition of the project that uses another definition.
+pub struct Link {
+    pub file: str
+    /// The first line of the definition that uses `target`. Zero for code that `@derive` writes.
+    pub line: u64
+    pub target: str
+    /// The project file that holds `target`, or nothing for outside code.
+    pub home: Option<str>
+}
+
+pub struct Project {
+    pub files: Vec<str>
+    pub symbols: Vec<Symbol>
+    /// The project files that define a name. Two files can each have a private one.
+    pub homes: Map<str, Vec<str>>
+}
+
+pub struct NoAnswer { pub why: str }
+
+/// How many names one `blood show` gets. Its start takes most of its time, so a batch is large.
+priv const BATCH: u64 = 4000
+priv const WIDTH: u64 = 6
+
+/// Code that the compiler or a package brings, and not the project.
+pub fn is_outside(file: str) -> bool { file.starts_with("std/") || file.starts_with(".blood/") }
+
+priv fn ask(folder: str, words: [str]) -> std.sys.Command {
+    let cmd = std.sys.command("blood")
+    cmd.cwd = folder.clone()
+    for word in words { std.sys.arg(mut cmd, word) }
+    cmd
+}
+
+/// What blood says when it refuses, such as after a syntax error.
+@derive(std.Json) priv struct Refusal {
+    message: str = ""
+    diagnostics: Vec<str> = []
+}
+
+priv fn reason(told: str) -> str {
+    let refusal = std.json.decode<Refusal>(told) catch { std.json.Bad { .. } => return told.trim().clone() }
+    let lines = refusal.diagnostics.clone()
+    if !refusal.message.is_empty() { lines.push(refusal.message.clone()) }
+    if lines.is_empty() { told.trim().clone() } else { std.text.join(lines, "\n").trim().clone() }
+}
+
+/// The output of a command that ended well. Anything else is no answer, never an empty answer.
+priv fn answer(out: std.sys.Output) -> str fails { NoAnswer } {
+    if out.status is .Code { code: 0u8 } { return out.stdout.clone() }
+    let told = if out.stderr.trim().is_empty() { out.stdout.clone() } else { out.stderr.clone() }
+    fail NoAnswer { why: "blood cannot read this project:\n${reason(told)}" }
+}
+
+pub fn read_project(folder: str) -> Project needs { std.sys.Process } fails { NoAnswer, std.sys.IoError } {
+    let outs = std.sys.run_batch([ask(folder, ["check", "--no-color"]), ask(folder, ["map", "--json", "--all", "--limit", "10000000"])], 1)?
+    // One after the other: blood refuses a check while another command loads the project.
+    // Links of code with a wrong type are not sure to be complete.
+    let _ = answer(outs[0])?
+    let text = answer(outs[1])?
+    let symbols = std.json.decode<Vec<Symbol>>(text) catch {
+        e => fail NoAnswer { why: "`blood map --json` has a form that septum does not know: ${e.format()}" }
+    }
+    project_of(move symbols)
+}
+
+pub fn project_of(move symbols: Vec<Symbol>) -> Project {
+    let files: Set<str> = Set.new()
+    let homes: Map<str, Vec<str>> = Map.new()
+    for s in symbols {
+        if is_outside(s.file) { continue }
+        let _ = files.insert(s.file.clone())
+        let known = homes.lookup(s.name) ?? []
+        if !known.contains(s.file) {
+            known.push(s.file.clone())
+            homes.insert(s.name.clone(), known)
+        }
+    }
+    let sorted = [f.clone() for f in files.items_view()]
+    sorted.sort()
+    Project { files: sorted, symbols: symbols, homes: homes }
+}
+
+/// Reads one answer of `blood show --callers --json`. One name gives an object, and more names give a list.
+pub fn read_callers(text: str) -> Vec<Target> fails { NoAnswer } {
+    let all = std.json.decode<Targets>(text) catch { e => fail NoAnswer { why: "`blood show --callers --json` has a form that septum does not know: ${e.format()}" } }
+    if !all.ok { fail NoAnswer { why: "blood does not know a name that it listed itself:\n${text.trim()}" } }
+    if !all.items.is_empty() { return all.items.clone() }
+    let one = std.json.decode<Target>(text) catch { e => fail NoAnswer { why: "`blood show --callers --json` has a form that septum does not know: ${e.format()}" } }
+    if one.target.is_empty() { fail NoAnswer { why: "`blood show --callers --json` names no target" } }
+    [one]
+}
+
+/// Every link from a project file to another project file, or to one of the outside `names`.
+pub fn links_to(folder: str, project: Project, names: Vec<str>) -> Vec<Link> needs { std.sys.Process } fails { NoAnswer, std.sys.IoError } {
+    let cmds: Vec<std.sys.Command> = []
+    let at: u64 = 0
+    while at < names.len() {
+        let end = std.num.min(at + BATCH, names.len())
+        let words: Vec<str> = ["show", "--callers", "--kind", "all", "--json", "--"]
+        for name in names[at..end] { words.push(name.clone()) }
+        cmds.push(ask(folder, words))
+        at = end
+    }
+    let links: Vec<Link> = []
+    let count: u64 = 0
+    for out in std.sys.run_batch(cmds, WIDTH)? {
+        let targets = read_callers(answer(out)?)?
+        count += targets.len()
+        for t in targets { add_links(project, t, mut links) }
+    }
+    if count != names.len() { fail NoAnswer { why: "septum asked blood for ${names.len()} names and got $count" } }
+    links
+}
+
+pub fn add_links(project: Project, target: Target, mut links: Vec<Link>) {
+    let homes = project.homes.lookup(target.target) ?? []
+    for c in target.callers {
+        if is_outside(c.file) { continue }
+        // A name that the file of the caller defines itself is that one.
+        if homes.contains(c.file) { continue }
+        if homes.is_empty() { links.push(Link { file: c.file.clone(), line: c.line, target: target.target.clone(), home: .None }) }
+        for home in homes {
+            links.push(Link { file: c.file.clone(), line: c.line, target: target.target.clone(), home: .Some(home.clone()) })
+        }
+    }
+}

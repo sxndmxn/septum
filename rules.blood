@@ -1,0 +1,175 @@
+/// The rules file: which files make a part, and which parts each part may use.
+namespace septum
+
+/// A named group: the files of a part, or the names of outside code.
+pub struct Group {
+    pub name: str
+    /// Files, folders and patterns for a part. Dotted names for outside code.
+    pub places: Vec<str>
+}
+
+pub struct Rules {
+    pub parts: Vec<Group>
+    pub outside: Vec<Group>
+    /// Which groups each part may use. A part without a line may use none.
+    pub may_use: Vec<Group>
+    pub ignore: Vec<str>
+    /// Single uses that a person looked at and allows, as `FILE: NAME`.
+    pub accept: Vec<str>
+}
+
+pub struct BadRules { pub why: str }
+
+priv fn strings(value: toml.Value, what: str) -> Vec<str> fails { BadRules } {
+    let .Array { items } = value else { fail BadRules { why: "$what must be a list, such as [\"a\", \"b\"]" } }
+    let out: Vec<str> = []
+    for item in items {
+        let .Str { v } = item else { fail BadRules { why: "$what must hold text only" } }
+        if v.is_empty() { fail BadRules { why: "$what holds an empty text" } }
+        out.push(v.clone())
+    }
+    out
+}
+
+priv fn groups(value: toml.Value, table: str) -> Vec<Group> fails { BadRules } {
+    let .Table { entries } = value else { fail BadRules { why: "$table must be a table: [$table]" } }
+    [Group { name: e.key.clone(), places: strings(e.value, "$table.${e.key}")? } for e in entries]
+}
+
+priv fn named(groups: [Group], name: str) -> bool {
+    for g in groups { if g.name == name { return true } }
+    false
+}
+
+pub fn Rules.knows(rules: Rules, name: str) -> bool { named(rules.parts, name) || named(rules.outside, name) }
+
+/// Refuses a name that no table explains, because a spelling mistake must not switch a rule off.
+priv fn agree(rules: Rules) fails { BadRules } {
+    if rules.parts.is_empty() { fail BadRules { why: "[parts] is missing or empty" } }
+    for group in rules.parts { if group.places.is_empty() { fail BadRules { why: "[parts] ${group.name} is empty" } } }
+    for group in rules.outside { if group.places.is_empty() { fail BadRules { why: "[outside] ${group.name} is empty" } } }
+    let seen: Set<str> = Set.new()
+    for group in rules.parts {
+        if named(rules.outside, group.name) { fail BadRules { why: "`${group.name}` is in both [parts] and [outside]" } }
+        for place in group.places {
+            if !seen.insert(place.clone()) { fail BadRules { why: "\"$place\" is in [parts] two times" } }
+        }
+    }
+    for group in rules.outside {
+        for place in group.places {
+            if !seen.insert(place.clone()) { fail BadRules { why: "\"$place\" is in [outside] two times" } }
+        }
+    }
+    for line in rules.may_use {
+        if !named(rules.parts, line.name) { fail BadRules { why: "[may_use] has `${line.name}`, but [parts] does not" } }
+        for name in line.places {
+            if name != "*" && !rules.knows(name) {
+                fail BadRules { why: "`${line.name}` may use `$name`, but [parts] and [outside] have no `$name`" }
+            }
+        }
+    }
+}
+
+pub fn read_rules(text: str) -> Rules fails { BadRules } {
+    let doc = toml.parse(text) catch { e => fail BadRules { why: "line ${e.line}: ${e.msg}" } }
+    let rules = Rules { parts: [], outside: [], may_use: [], ignore: [], accept: [] }
+    let .Table { entries } = doc else { fail BadRules { why: "the file must hold tables" } }
+    for entry in entries {
+        match entry.key {
+            "parts" => { rules.parts = groups(entry.value, "parts")? }
+            "outside" => { rules.outside = groups(entry.value, "outside")? }
+            "may_use" => { rules.may_use = groups(entry.value, "may_use")? }
+            "ignore" => { rules.ignore = strings(entry.value, "ignore")? }
+            "accept" => { rules.accept = strings(entry.value, "accept")? }
+            _ => fail BadRules { why: "`${entry.key}` is not known. Use parts, outside, may_use, ignore and accept" }
+        }
+    }
+    agree(rules)?
+    rules
+}
+
+/// Does `text` fit `pattern`, where each `*` stands for any text?
+priv fn fits(pattern: str, text: str) -> bool {
+    let pieces = pattern.split("*")
+    let last = pieces.len() - 1
+    if last == 0 { return pattern == text }
+    if text.len() < pieces[0].len() + pieces[last].len() { return false }
+    if !text.starts_with(pieces[0]) || !text.ends_with(pieces[last]) { return false }
+    let at = pieces[0].len()
+    let end = text.len() - pieces[last].len()
+    for i in 1..last {
+        let found = text.find_from(pieces[i], at) catch { NotFound { .. } => return false }
+        if found + pieces[i].len() > end { return false }
+        at = found + pieces[i].len()
+    }
+    true
+}
+
+/// Does `place` hold the file `path`? A place is a file, a folder or a pattern.
+pub fn holds(place: str, path: str) -> bool {
+    if place.contains("*") { return fits(place, path) }
+    if place.ends_with("/") { return path.starts_with(place) }
+    path == place || path.starts_with("$place/")
+}
+
+/// How exactly a place names a file: its full name, then its folder, then a pattern. A longer place is more exact.
+priv fn weight(place: str, path: str) -> u64 {
+    if place == path { return std.u64.MAX }
+    if place.contains("*") { place.len() } else { 1_000_000 + place.len() }
+}
+
+/// A place in the rules, with the part that it belongs to.
+pub struct Fit {
+    pub part: str
+    pub place: str
+}
+
+/// The part of a file. The most exact place wins, so one file can leave the part of its folder.
+pub fn Rules.fit_of(rules: Rules, path: str) -> Option<Fit> {
+    let best: Option<Fit> = .None
+    let most: u64 = 0
+    for group in rules.parts {
+        for place in group.places {
+            if !holds(place, path) { continue }
+            let size = weight(place, path)
+            if size > most {
+                most = size
+                best = .Some(Fit { part: group.name.clone(), place: place.clone() })
+            }
+        }
+    }
+    best
+}
+
+pub fn Rules.part_of(rules: Rules, path: str) -> Option<str> {
+    let .Some(fit) = rules.fit_of(path) else { return .None }
+    .Some(fit.part.clone())
+}
+
+pub fn Rules.ignores(rules: Rules, path: str) -> bool {
+    for place in rules.ignore { if holds(place, path) { return true } }
+    false
+}
+
+/// The outside group of a dotted name. The longest name wins.
+pub fn Rules.outside_of(rules: Rules, name: str) -> Option<str> {
+    let best: Option<str> = .None
+    let length: u64 = 0
+    for group in rules.outside {
+        for place in group.places {
+            if (name == place || name.starts_with("$place.")) && place.len() > length {
+                length = place.len()
+                best = .Some(group.name.clone())
+            }
+        }
+    }
+    best
+}
+
+pub fn Rules.allows(rules: Rules, from: str, to: str) -> bool {
+    if from == to { return true }
+    for line in rules.may_use {
+        if line.name == from { return line.places.contains(to) || line.places.contains("*") }
+    }
+    false
+}

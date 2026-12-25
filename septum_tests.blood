@@ -1,0 +1,196 @@
+namespace septum
+
+priv const SAMPLE: str = """
+ignore = ["*_tests.blood"]
+[parts]
+web = ["app/web/"]
+door = ["app/web/door.blood"]
+store = ["app/store.blood"]
+[outside]
+database = ["sql"]
+driver = ["sql.pg"]
+[may_use]
+web = ["door"]
+door = ["*"]
+store = ["database"]
+"""
+
+priv fn refusal(text: str) -> str {
+    let _ = read_rules(text) catch { BadRules { why } => return why }
+    "none"
+}
+
+test "a rules file with a mistake is refused, and never read as no rule" {
+    assert refusal(SAMPLE) == "none"
+    assert refusal("[part]\na = [\"b\"]").contains("`part` is not known")
+    assert refusal("[parts]\na = \"b\"").contains("must be a list")
+    assert refusal("[parts]").contains("missing or empty")
+    assert refusal("[parts]\na = [\"x\"]\n[may_use]\nb = []").contains("[parts] does not")
+    assert refusal("[parts]\na = [\"x\"]\n[may_use]\na = [\"stroe\"]").contains("no `stroe`")
+    assert refusal("[parts]\na = [\"x\"]\nb = [\"x\"]").contains("two times")
+    assert refusal("[parts]\na = [\"x\"]\n[outside]\na = [\"y\"]").contains("both")
+    assert refusal("[parts]\na = []").contains("is empty")
+    assert refusal("[parts]\na = [\"x\"]\n[outside]\nb = []").contains("is empty")
+    assert refusal("[parts\n").contains("line 1")
+}
+
+test "a place is a file, a folder or a pattern" {
+    assert holds("app", "app/a.blood") && holds("app/", "app/b/a.blood") && holds("app/a.blood", "app/a.blood")
+    assert !holds("app", "apple/a.blood") && !holds("app/a", "app/a.blood")
+    assert holds("*_view.blood", "app/x_view.blood") && holds("app/*/view.blood", "app/x/view.blood")
+    assert !holds("ab*ba.blood", "aba.blood") && !holds("a*b*b", "ab") && holds("a*b*b", "abb")
+}
+
+test "the most exact place wins, and `*` allows all" {
+    let rules = read_rules(SAMPLE)?
+    assert rules.part_of("app/web/page.blood") == .Some("web")
+    assert rules.part_of("app/web/door.blood") == .Some("door")
+    assert rules.part_of("other.blood").is_none()
+    let wide = read_rules("[parts]\nrest = [\"*.blood\"]\nweb = [\"w/\"]\n")?
+    assert wide.part_of("w/page.blood") == .Some("web") && wide.part_of("page.blood") == .Some("rest")
+    assert rules.outside_of("sql.Row") == .Some("database")
+    assert rules.outside_of("sql.pg.Row") == .Some("driver")
+    assert rules.outside_of("sqlite.Row").is_none()
+    assert rules.allows("web", "web") && rules.allows("web", "door") && !rules.allows("web", "database")
+    assert rules.allows("door", "database") && !rules.allows("store", "web")
+}
+
+test "the line of a break is the line of the use" {
+    let text = """
+/// Opens app.store.open for the page.
+pub fn page() -> str {
+    let a = 1
+    // app.store.open
+    let b = reopen()
+    app.store.open()
+}
+
+pub fn other() { app.store.shut() }
+"""
+    let start: u64 = if text.starts_with("\n") { 2 } else { 1 }
+    let text = bare(text)
+    assert use_line(text, start, "app.store.open") == start + 5
+    // A method call names only the last word.
+    assert use_line(text, start, "app.Kind.reopen") == start + 4
+    // The use of another definition does not count. The start is the honest answer.
+    assert use_line(text, start, "app.store.shut") == start
+    assert use_line(text, 0, "app.store.shut") == start + 8
+}
+
+priv fn found(text: str, target: str) -> u64 { use_line(bare(text), 1, target) }
+
+test "quoted text, comments and variables are not the use" {
+    assert found("pub fn f() {\n    let open = true\n    x.open()\n}\n", "app.Kind.open") == 3
+    assert found("pub fn f() {\n    let a = \"app.store.make\"\n    app.store.make()\n}\n", "app.store.make") == 3
+    assert found("pub fn f() {\n    let a = \"\"\"\nleft app.store.make\n\"\"\"\n    app.store.make()\n}\n", "app.store.make") == 5
+    assert found("pub fn f(\n    a: u64,\n)\n{\n    app.store.make()\n}\n", "app.store.make") == 5
+    assert found("pub fn f() {\n    let q = '\"'\n    show(\"é $${app.store.make({ x => \"}\" })} b\")\n}\n", "app.store.make") == 3
+    let raw = "let a = r#\"x \"app\" $${b}\"# + c // \"d\n\"e\\\"f\" g"
+    let code = bare(raw)
+    assert code.len() == raw.len() && code.contains("+ c") && code.ends_with(" g")
+    assert !code.contains("app") && !code.contains("b") && !code.contains("d") && !code.contains("f")
+}
+
+test "one name and more names have different answers from blood" {
+    let one = read_callers("{\"target\":\"a.b\",\"callers\":[{\"name\":\"c\",\"file\":\"c.blood\",\"line\":3}]}")?
+    assert one.len() == 1 && one[0].callers[0].line == 3
+    let two = read_callers("{\"ok\":true,\"items\":[{\"target\":\"a\",\"callers\":[]},{\"target\":\"b\",\"callers\":[]}]}")?
+    assert two.len() == 2
+    assert (try read_callers("{\"ok\":false,\"items\":[]}")) is .Err(_)
+    assert (try read_callers("{\"other\":1}")) is .Err(_)
+    assert (try read_callers("")) is .Err(_)
+}
+
+priv fn write(folder: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$folder/$path", std.bytes.of_str(text))?
+}
+
+/// "clean", "breaks", or why septum cannot tell.
+priv fn answer_of(folder: str) -> str needs { Machine } fails { std.sys.IoError } {
+    let status = inspect(folder, false) catch {
+        NoAnswer { why } => return why
+        _ => ?
+    }
+    if status == 0 { "clean" } else { "breaks" }
+}
+
+priv fn cannot_tell(folder: str) -> bool needs { Machine } {
+    let status: Option<u8> = try inspect(folder, false)
+    status.is_none()
+}
+
+priv fn link(from: str, to: str, ok: bool) -> Edge { Edge { from: from.clone(), to: to.clone(), links: 1, allowed: ok } }
+
+test "the picture leaves out an allowed link that a path shows, and never a break" {
+    let edges = [link("a", "b", true), link("b", "c", true), link("a", "c", true), link("a", "d", false), link("b", "d", true)]
+    let gone = shown_twice(edges)
+    assert gone.len() == 1 && gone.contains(2)
+    // In a circle, enough links stay to show it.
+    assert shown_twice([link("a", "b", true), link("b", "a", true)]).is_empty()
+}
+
+test "first rules never give two groups one name, and `contests` is not a test folder" {
+    let files = ["app.blood", "app/b.blood", "contests/c.blood", "tests/d.blood"]
+    let project = project_of([Symbol { name: "app.a", kind: "fn", file: f.clone() } for f in files])
+    let links: Vec<Link> = [Link { file: "app.blood", line: 1, target: "app.x", home: .None }]
+    let rules = read_rules(write_rules(first_rules(project, links)))?
+    for f in ["app.blood", "app/b.blood", "contests/c.blood"] { assert rules.part_of(f).is_some() && !rules.ignores(f) }
+    assert rules.part_of("app.blood") != rules.part_of("app/b.blood") && rules.outside.len() == 1 && rules.ignores("tests/d.blood")
+}
+
+test "a real project: a clean one passes, a break fails, and broken code is never clean" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("septum-")?
+        defer tmp.close_quiet()
+        let at = tmp.join("shop")?
+        for f in ["web", "store"] { std.sys.Fs.make_dir_all("$at/$f")? }
+        write(at, "workspace.blood", "Workspace { members: [\"web\", \"store\"] }\n")?
+        write(at, "web/package.blood", "Package { name: \"web\", deps: [Dep { name: \"store\" }] }\n")?
+        write(at, "store/package.blood", "Package { name: \"store\" }\n")?
+        write(at, "store/store.blood", "namespace store\n\npub struct Box { pub n: u64 }\n\npub fn Box.open(b: Box) -> u64 { b.n }\n\npub fn made() -> Box { Box { n: 1 } }\n")?
+        write(at, "store/face.blood", "namespace store\n\npub fn count() -> u64 { made().open() }\n\npub fn read(p: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(p)? }\n")?
+        write(at, "web/page.blood", "namespace web\n\npub fn page() -> u64 {\n    store.count()\n}\n")?
+        write(at, "septum.toml", "[parts]\nweb = [\"web/\"]\nface = [\"store/face.blood\"]\nstore = [\"store/\"]\n[outside]\nfiles = [\"std.sys.Fs\"]\n[may_use]\nweb = [\"face\"]\nface = [\"store\", \"files\"]\n")?
+        assert answer_of(at)? == "clean"
+
+        // Each use is a break: a call, a method that names no package, and access to files.
+        write(at, "web/page.blood", "namespace web\n\npub fn page() -> u64 {\n    let box = store.made()\n    box.open()\n}\n\npub fn text() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {\n    store.read(\"a\")?\n}\n")?
+        assert answer_of(at)? == "breaks"
+        let rules = read_rules(read_file("$at/septum.toml")?)?
+        let project = read_project(at)?
+        let links = links_to(at, project, names_of(rules, project))?
+        let texts: Map<str, str> = Map.new()
+        for f in project.files { texts.insert(f.clone(), read_file("$at/$f")?) }
+        let report = judge(rules, project, links, texts)
+        let told = ["${b.file}:${b.line}: ${b.why}" for b in report.breaks]
+        assert told.contains("web/page.blood:4: web may not use store: store.made")
+        assert told.contains("web/page.blood:5: web may not use store: store.Box.open (a method call)")
+        assert told.contains("web/page.blood:8: web may not use files: std.sys.Fs")
+        let source = chart(rules, project, report)
+        assert source.contains("==>|2 breaks|")
+        assert picture(source)?.starts_with("<?xml") || picture(source)?.starts_with("<svg")
+
+        // A person can accept one use. An accepted use that is gone is a mistake in the rules.
+        let accept: str = "accept = [\"web/page.blood: store.made\", \"web/page.blood: store.Box.open\", \"web/page.blood: std.sys.Fs\"]\n"
+        let kept = read_file("$at/septum.toml")?
+        write(at, "septum.toml", "$accept$kept")?
+        assert answer_of(at)? == "clean"
+        write(at, "septum.toml", "accept = [\"web/page.blood: store.gone\"]\n$kept")?
+        assert cannot_tell(at)
+
+        // First rules allow what the code does.
+        write(at, "septum.toml", write_rules(first_rules(project, links)))?
+        assert answer_of(at)? == "clean"
+
+        // A new file in no part is a break.
+        write(at, "septum.toml", "[parts]\nweb = [\"web/\"]\n")?
+        assert answer_of(at)? == "breaks"
+        write(at, "septum.toml", "[parts]\nweb = [\"web/\", \"gone.blood\"]\n")?
+        assert cannot_tell(at)
+        write(at, "septum.toml", "[parts]\nweb = [\"web/\", \"store/\"]\n")?
+        write(at, "web/page.blood", "namespace web\n\npub fn page( {\n")?
+        assert cannot_tell(at)
+        write(at, "web/page.blood", "namespace web\n\npub fn page() -> str { 4 }\n")?
+        assert cannot_tell(at)
+    }
+}
