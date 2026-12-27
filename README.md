@@ -8,7 +8,7 @@ Septum keeps the parts of a Blood project apart. You say which part may use whic
 just install
 ```
 
-You need Blood 0.0.23, Clang and `just`.
+You need Blood 0.0.25, Clang and `just`.
 
 ## Use it
 
@@ -84,7 +84,7 @@ git clone --depth 1 --branch v0.1.0 https://github.com/sxndmxn/septum
 cd septum && BLOOD_TOOLCHAIN_AUTO=1 blood build septum.main -o septum
 ```
 
-Septum needs Blood 0.0.23 for this build, and the second line downloads it when it is missing. Then Septum runs the `blood` that your project uses. It works with projects on Blood 0.0.20 and 0.0.23.
+Septum needs Blood 0.0.25 for this build. The second command downloads Blood if necessary. Septum then runs the `blood` version that your project uses. Septum supports projects on Blood 0.0.20, 0.0.23 and 0.0.25.
 
 ## How it knows
 
