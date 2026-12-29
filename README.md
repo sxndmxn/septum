@@ -1,5 +1,7 @@
 # Septum
 
+[![BloodPkg](https://bloodpkg.org/badge/sxndmxn/septum.svg)](https://bloodpkg.org/pkg/sxndmxn/septum/)
+
 Septum keeps the parts of a Blood project apart. You say which part may use which. Septum names the file and the line of each use that breaks a rule. Septum is a dependency checker. A *septum* is the wall between the two sides of a heart. It is written in Blood.
 
 `blood lint` takes no rules of your own, and `blood check` lets a package call another one of its workspace that its `package.blood` does not list.
